@@ -38,41 +38,53 @@ func dockerLogin() error {
 	return nil
 }
 
-func getRemoteDigest(image string) (string, error) {
-	imageParts := strings.Split(image, "/")
-	if len(imageParts) != 2 {
-		return "", fmt.Errorf("invalid image format")
-	}
+func getDockerHubToken() (string, error) {
+	username := os.Getenv("DOCKER_USERNAME")
+	password := os.Getenv("DOCKER_TOKEN")
 
-	namespace := imageParts[0]
+	payload := fmt.Sprintf(`{"username":"%s","password":"%s"}`, username, password)
 
-	repoTag := strings.SplitN(imageParts[1], ":", 2)
-	if len(repoTag) != 2 {
-		return "", fmt.Errorf("invalid repo:tag format")
-	}
-
-	repo := repoTag[0]
-	tag := repoTag[1]
-
-	url := fmt.Sprintf(
-		"https://hub.docker.com/v2/repositories/%s/%s/tags/%s/",
-		namespace,
-		repo,
-		tag,
+	resp, err := http.Post(
+		"https://hub.docker.com/v2/users/login/",
+		"application/json",
+		strings.NewReader(payload),
 	)
-
-	fmt.Println("checking:", url)
-
-	resp, err := http.Get(url)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	token, ok := result["token"].(string)
+	if !ok {
+		return "", fmt.Errorf("token not found")
+	}
+
+	return token, nil
+}
+
+func getRemoteDigest(image string) (string, error) {
+	token, err := getDockerHubToken()
+	if err != nil {
 		return "", err
 	}
+
+	url := "https://hub.docker.com/v2/repositories/webbe3/youme/tags/backend-latest/"
+
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "JWT "+token)
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	var result map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&result)
 
 	imagesRaw, ok := result["images"]
 	if !ok {
@@ -80,18 +92,9 @@ func getRemoteDigest(image string) (string, error) {
 	}
 
 	images := imagesRaw.([]interface{})
-	if len(images) == 0 {
-		return "", fmt.Errorf("no images found")
-	}
-
 	imageInfo := images[0].(map[string]interface{})
 
-	digest, ok := imageInfo["digest"].(string)
-	if !ok {
-		return "", fmt.Errorf("digest not found")
-	}
-
-	return digest, nil
+	return imageInfo["digest"].(string), nil
 }
 
 func getLocalDigest(image string) (string, error) {
