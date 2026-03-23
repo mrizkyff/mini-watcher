@@ -1,0 +1,12 @@
+[
+  {
+    "name": "backend",
+    "image": "youruser/backend:latest",
+    "compose_path": "/home/ubuntu/backend/docker-compose.yml"
+  },
+  {
+    "name": "frontend",
+    "image": "youruser/frontend:latest",
+    "compose_path": "/home/ubuntu/frontend/docker-compose.yml"
+  }
+]
