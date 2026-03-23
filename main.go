@@ -40,10 +40,17 @@ func dockerLogin() error {
 
 func getRemoteDigest(image string) (string, error) {
 	parts := strings.Split(image, "/")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("invalid image format")
+	}
+
 	repoTag := strings.Split(parts[1], ":")
+	if len(repoTag) != 2 {
+		return "", fmt.Errorf("invalid image tag")
+	}
 
 	url := fmt.Sprintf(
-		"https://registry.hub.docker.com/v2/repositories/%s/%s/tags/%s",
+		"https://hub.docker.com/v2/repositories/%s/%s/tags/%s",
 		parts[0],
 		repoTag[0],
 		repoTag[1],
@@ -60,10 +67,27 @@ func getRemoteDigest(image string) (string, error) {
 		return "", err
 	}
 
-	images := result["images"].([]interface{})
-	imageInfo := images[0].(map[string]interface{})
+	rawImages, ok := result["images"]
+	if !ok {
+		return "", fmt.Errorf("images field not found: %v", result)
+	}
 
-	return imageInfo["digest"].(string), nil
+	images, ok := rawImages.([]interface{})
+	if !ok || len(images) == 0 {
+		return "", fmt.Errorf("images invalid: %v", result)
+	}
+
+	imageInfo, ok := images[0].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("invalid image info")
+	}
+
+	digest, ok := imageInfo["digest"].(string)
+	if !ok {
+		return "", fmt.Errorf("digest not found")
+	}
+
+	return digest, nil
 }
 
 func getLocalDigest(image string) (string, error) {
