@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,9 +21,30 @@ type Service struct {
 
 const interval = 1 * time.Minute
 
-func dockerLogin() error {
+type dockerHubLoginResponse struct {
+	Token string `json:"token"`
+}
+
+type dockerHubTagResponse struct {
+	Images []struct {
+		Digest string `json:"digest"`
+	} `json:"images"`
+}
+
+func getDockerCredentials() (string, string, error) {
 	username := os.Getenv("DOCKER_USERNAME")
 	token := os.Getenv("DOCKER_TOKEN")
+	if username == "" || token == "" {
+		return "", "", fmt.Errorf("DOCKER_USERNAME and DOCKER_TOKEN must be set")
+	}
+	return username, token, nil
+}
+
+func dockerLogin() error {
+	username, token, err := getDockerCredentials()
+	if err != nil {
+		return err
+	}
 
 	cmd := exec.Command("docker", "login", "-u", username, "--password-stdin")
 	cmd.Stdin = strings.NewReader(token)
@@ -39,72 +61,118 @@ func dockerLogin() error {
 }
 
 func getDockerHubToken() (string, error) {
-	username := os.Getenv("DOCKER_USERNAME")
-	password := os.Getenv("DOCKER_TOKEN")
+	username, password, err := getDockerCredentials()
+	if err != nil {
+		return "", err
+	}
 
-	payload := fmt.Sprintf(`{"username":"%s","password":"%s"}`, username, password)
+	loginBody, err := json.Marshal(map[string]string{
+		"username": username,
+		"password": password,
+	})
+	if err != nil {
+		return "", err
+	}
 
-	resp, err := http.Post(
+	response, err := http.Post(
 		"https://hub.docker.com/v2/users/login/",
 		"application/json",
-		strings.NewReader(payload),
+		bytes.NewReader(loginBody),
 	)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer response.Body.Close()
 
-	var result map[string]interface{}
-	json.NewDecoder(resp.Body).Decode(&result)
-
-	token, ok := result["token"].(string)
-	if !ok {
-		return "", fmt.Errorf("token not found")
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		responseBody, _ := io.ReadAll(response.Body)
+		return "", fmt.Errorf("docker hub login failed: %s", strings.TrimSpace(string(responseBody)))
 	}
 
-	return token, nil
+	var loginResponse dockerHubLoginResponse
+	if err := json.NewDecoder(response.Body).Decode(&loginResponse); err != nil {
+		return "", err
+	}
+
+	if loginResponse.Token == "" {
+		return "", fmt.Errorf("docker hub token not found")
+	}
+
+	return loginResponse.Token, nil
+}
+
+func parseImageReference(image string) (string, string, string, error) {
+	imageWithoutDigest := strings.Split(image, "@")[0]
+	tagParts := strings.SplitN(imageWithoutDigest, ":", 2)
+	namePart := tagParts[0]
+	tag := "latest"
+	if len(tagParts) == 2 && tagParts[1] != "" {
+		tag = tagParts[1]
+	}
+
+	nameParts := strings.Split(namePart, "/")
+	if len(nameParts) != 2 {
+		return "", "", "", fmt.Errorf("invalid image format: %s", image)
+	}
+
+	return nameParts[0], nameParts[1], tag, nil
 }
 
 func getRemoteDigest(image string) (string, error) {
+	namespace, repository, tag, err := parseImageReference(image)
+	if err != nil {
+		return "", err
+	}
+
 	token, err := getDockerHubToken()
 	if err != nil {
 		return "", err
 	}
 
-	url := "https://hub.docker.com/v2/repositories/webbe3/youme/tags/backend-latest/"
+	url := fmt.Sprintf("https://hub.docker.com/v2/repositories/%s/%s/tags/%s/", namespace, repository, tag)
 
-	req, _ := http.NewRequest("GET", url, nil)
-	req.Header.Set("Authorization", "JWT "+token)
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	request, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	request.Header.Set("Authorization", "JWT "+token)
 
-	var result map[string]interface{}
-	json.NewDecoder(resp.Body).Decode(&result)
+	client := &http.Client{}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
 
-	imagesRaw, ok := result["images"]
-	if !ok {
-		return "", fmt.Errorf("images field not found: %v", result)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		responseBody, _ := io.ReadAll(response.Body)
+		return "", fmt.Errorf("cannot fetch remote digest for %s: %s", image, strings.TrimSpace(string(responseBody)))
 	}
 
-	images := imagesRaw.([]interface{})
-	imageInfo := images[0].(map[string]interface{})
+	var tagResponse dockerHubTagResponse
+	if err := json.NewDecoder(response.Body).Decode(&tagResponse); err != nil {
+		return "", err
+	}
+	if len(tagResponse.Images) == 0 {
+		return "", fmt.Errorf("remote image digest not found for %s", image)
+	}
+	if tagResponse.Images[0].Digest == "" {
+		return "", fmt.Errorf("remote image digest is empty for %s", image)
+	}
 
-	return imageInfo["digest"].(string), nil
+	return tagResponse.Images[0].Digest, nil
 }
 
 func getLocalDigest(image string) (string, error) {
 	cmd := exec.Command("docker", "inspect", "--format={{index .RepoDigests 0}}", image)
 
 	var out bytes.Buffer
+	var errOut bytes.Buffer
 	cmd.Stdout = &out
+	cmd.Stderr = &errOut
 
 	if err := cmd.Run(); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(errOut.String()))
 	}
 
 	parts := strings.Split(strings.TrimSpace(out.String()), "@")
@@ -116,21 +184,39 @@ func getLocalDigest(image string) (string, error) {
 }
 
 func pullWithRetry(image string) error {
+	var lastErr error
 	for i := 0; i < 3; i++ {
 		cmd := exec.Command("docker", "pull", image)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
 
 		if err := cmd.Run(); err == nil {
 			return nil
+		} else {
+			lastErr = fmt.Errorf("docker pull failed: %s", strings.TrimSpace(out.String()))
 		}
 
-		if err := dockerLogin(); err != nil {
-			return err
+		if err := dockerLogin(); err == nil {
+			continue
 		}
 
 		time.Sleep(5 * time.Second)
 	}
 
+	if lastErr != nil {
+		return lastErr
+	}
+
 	return fmt.Errorf("pull failed")
+}
+
+func isImageNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errorMessage := strings.ToLower(err.Error())
+	return strings.Contains(errorMessage, "no such object") || strings.Contains(errorMessage, "no such image")
 }
 
 func deploy(service Service) error {
@@ -164,11 +250,6 @@ func loadServices() ([]Service, error) {
 }
 
 func main() {
-	if err := dockerLogin(); err != nil {
-		fmt.Println(err)
-		return
-	}
-
 	services, err := loadServices()
 	if err != nil {
 		fmt.Println(err)
@@ -187,7 +268,15 @@ func main() {
 
 			localDigest, err := getLocalDigest(service.Image)
 			if err != nil {
-				fmt.Println(err)
+				if isImageNotFoundError(err) {
+					fmt.Println("deploy:", service.Name)
+					if err := deploy(service); err != nil {
+						fmt.Println(err)
+					}
+					continue
+				}
+
+				fmt.Println("cannot inspect local image:", err)
 				continue
 			}
 
