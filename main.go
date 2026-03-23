@@ -39,22 +39,29 @@ func dockerLogin() error {
 }
 
 func getRemoteDigest(image string) (string, error) {
-	parts := strings.Split(image, "/")
-	if len(parts) != 2 {
+	imageParts := strings.Split(image, "/")
+	if len(imageParts) != 2 {
 		return "", fmt.Errorf("invalid image format")
 	}
 
-	repoTag := strings.Split(parts[1], ":")
+	namespace := imageParts[0]
+
+	repoTag := strings.SplitN(imageParts[1], ":", 2)
 	if len(repoTag) != 2 {
-		return "", fmt.Errorf("invalid image tag")
+		return "", fmt.Errorf("invalid repo:tag format")
 	}
 
+	repo := repoTag[0]
+	tag := repoTag[1]
+
 	url := fmt.Sprintf(
-		"https://hub.docker.com/v2/repositories/%s/%s/tags/%s",
-		parts[0],
-		repoTag[0],
-		repoTag[1],
+		"https://hub.docker.com/v2/repositories/%s/%s/tags/%s/",
+		namespace,
+		repo,
+		tag,
 	)
+
+	fmt.Println("checking:", url)
 
 	resp, err := http.Get(url)
 	if err != nil {
@@ -67,20 +74,17 @@ func getRemoteDigest(image string) (string, error) {
 		return "", err
 	}
 
-	rawImages, ok := result["images"]
+	imagesRaw, ok := result["images"]
 	if !ok {
 		return "", fmt.Errorf("images field not found: %v", result)
 	}
 
-	images, ok := rawImages.([]interface{})
-	if !ok || len(images) == 0 {
-		return "", fmt.Errorf("images invalid: %v", result)
+	images := imagesRaw.([]interface{})
+	if len(images) == 0 {
+		return "", fmt.Errorf("no images found")
 	}
 
-	imageInfo, ok := images[0].(map[string]interface{})
-	if !ok {
-		return "", fmt.Errorf("invalid image info")
-	}
+	imageInfo := images[0].(map[string]interface{})
 
 	digest, ok := imageInfo["digest"].(string)
 	if !ok {
