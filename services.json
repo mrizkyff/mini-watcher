@@ -1,12 +1,14 @@
 [
   {
     "name": "backend",
-    "image": "youruser/backend:latest",
-    "compose_path": "/home/ubuntu/backend/docker-compose.yml"
+    "image": "webbe3/youme:backend-latest",
+    "container_name": "backend",
+    "port": "1323:1323"
   },
   {
     "name": "frontend",
-    "image": "youruser/frontend:latest",
-    "compose_path": "/home/ubuntu/frontend/docker-compose.yml"
+    "image": "webbe3/youme:frontend-latest",
+    "container_name": "frontend",
+    "port": "3000:3000"
   }
 ]

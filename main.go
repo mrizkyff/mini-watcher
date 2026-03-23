@@ -12,9 +12,10 @@ import (
 )
 
 type Service struct {
-	Name        string `json:"name"`
-	Image       string `json:"image"`
-	ComposePath string `json:"compose_path"`
+	Name          string `json:"name"`
+	Image         string `json:"image"`
+	ContainerName string `json:"container_name"`
+	Port          string `json:"port"`
 }
 
 const interval = 1 * time.Minute
@@ -30,26 +31,23 @@ func dockerLogin() error {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 
-	err := cmd.Run()
-	if err != nil {
+	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("docker login failed: %s", out.String())
 	}
 
-	fmt.Println("docker login success")
 	return nil
 }
 
 func getRemoteDigest(image string) (string, error) {
 	parts := strings.Split(image, "/")
-	if len(parts) != 2 {
-		return "", fmt.Errorf("invalid image")
-	}
-
 	repoTag := strings.Split(parts[1], ":")
-	repo := repoTag[0]
-	tag := repoTag[1]
 
-	url := fmt.Sprintf("https://registry.hub.docker.com/v2/repositories/%s/%s/tags/%s", parts[0], repo, tag)
+	url := fmt.Sprintf(
+		"https://registry.hub.docker.com/v2/repositories/%s/%s/tags/%s",
+		parts[0],
+		repoTag[0],
+		repoTag[1],
+	)
 
 	resp, err := http.Get(url)
 	if err != nil {
@@ -86,15 +84,14 @@ func getLocalDigest(image string) (string, error) {
 	return parts[1], nil
 }
 
-func pullWithRetry(composePath string) error {
+func pullWithRetry(image string) error {
 	for i := 0; i < 3; i++ {
-		cmd := exec.Command("docker", "compose", "-f", composePath, "pull")
+		cmd := exec.Command("docker", "pull", image)
 
 		if err := cmd.Run(); err == nil {
 			return nil
 		}
 
-		fmt.Println("pull failed, relogin retry...")
 		if err := dockerLogin(); err != nil {
 			return err
 		}
@@ -102,15 +99,24 @@ func pullWithRetry(composePath string) error {
 		time.Sleep(5 * time.Second)
 	}
 
-	return fmt.Errorf("pull failed after retry")
+	return fmt.Errorf("pull failed")
 }
 
-func deploy(composePath string) error {
-	if err := pullWithRetry(composePath); err != nil {
+func deploy(service Service) error {
+	if err := pullWithRetry(service.Image); err != nil {
 		return err
 	}
 
-	cmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d")
+	exec.Command("docker", "stop", service.ContainerName).Run()
+	exec.Command("docker", "rm", service.ContainerName).Run()
+
+	cmd := exec.Command(
+		"docker", "run", "-d",
+		"--name", service.ContainerName,
+		"-p", service.Port,
+		service.Image,
+	)
+
 	return cmd.Run()
 }
 
@@ -144,21 +150,21 @@ func main() {
 
 			remoteDigest, err := getRemoteDigest(service.Image)
 			if err != nil {
-				fmt.Println("remote error:", err)
+				fmt.Println(err)
 				continue
 			}
 
 			localDigest, err := getLocalDigest(service.Image)
 			if err != nil {
-				fmt.Println("local error:", err)
+				fmt.Println(err)
 				continue
 			}
 
 			if remoteDigest != localDigest {
 				fmt.Println("deploy:", service.Name)
 
-				if err := deploy(service.ComposePath); err != nil {
-					fmt.Println("deploy failed:", err)
+				if err := deploy(service); err != nil {
+					fmt.Println(err)
 				}
 			}
 		}
